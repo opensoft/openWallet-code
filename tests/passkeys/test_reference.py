@@ -99,7 +99,7 @@ def test_registration_and_assertion_across_wallet_restart(tmp_path):
     _, other_id, other_key = parse_attestation(other.attestation_object)
     assert other_id != credential_id
     assert other_key.public_numbers() != public_key.public_numbers()
-    with sqlite3.connect(database) as connection:
+    with closing(sqlite3.connect(database)) as connection:
         records = connection.execute("SELECT id, wrapped_key FROM passkeys").fetchall()
     assert {item[0] for item in records} == {credential_id, other_id}
     for _, wrapped in records:
@@ -145,7 +145,7 @@ def test_refuse_invalid_client_context_before_approving(tmp_path):
             wallet.register(request)
     with pytest.raises(PasskeyError, match="invalid-ceremony"):
         wallet.get_assertion({"grant": "delegation-grant", "approval": True}, secrets.token_bytes(32))
-    with sqlite3.connect(tmp_path / "wallet.sqlite") as connection:
+    with closing(sqlite3.connect(tmp_path / "wallet.sqlite")) as connection:
         assert connection.execute("SELECT COUNT(*) FROM passkeys").fetchone() == (0,)
 
 
@@ -161,7 +161,7 @@ def test_holder_verification_is_required_on_every_operation(tmp_path, decision):
         wallet.register(ceremony("create"))
     with pytest.raises(PasskeyError, match="user-verification-required"):
         wallet.get_assertion(ceremony("get"), credential.credential_id)
-    with sqlite3.connect(database) as connection:
+    with closing(sqlite3.connect(database)) as connection:
         assert connection.execute("SELECT COUNT(*) FROM passkeys").fetchone() == (1,)
 
 
@@ -173,7 +173,7 @@ def test_copying_encrypted_storage_to_another_key_or_credential_fails(tmp_path):
     other_device = PasskeyWallet(database, storage_key=secrets.token_bytes(32), confirm_user=lambda *_: True)
     with pytest.raises(PasskeyError, match="credential-unavailable"):
         other_device.get_assertion(ceremony("get"), first.credential_id)
-    with sqlite3.connect(database) as connection:
+    with closing(sqlite3.connect(database)) as connection, connection:
         connection.execute("UPDATE passkeys SET wrapped_key = (SELECT wrapped_key FROM passkeys WHERE id = ?) WHERE id = ?",
                            (first.credential_id, second.credential_id))
     with pytest.raises(PasskeyError, match="credential-unavailable"):
