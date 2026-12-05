@@ -6,7 +6,7 @@ adapter must establish both and verify the browser's context before invoking it.
 import base64
 from collections.abc import Callable
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 from pathlib import Path
@@ -24,6 +24,26 @@ import rfc8785
 
 class PasskeyError(ValueError):
     """A bounded, non-secret refusal from the wallet reference."""
+
+
+@dataclass(frozen=True)
+class PasskeyScope:
+    tenant: str
+    account: str
+    rp_id: str
+    origin: str
+    user_handle: bytes
+
+
+@dataclass(frozen=True)
+class SyncChannel:
+    """One directed pairing supplied by the trusted local device adapter."""
+
+    tenant: str
+    account: str
+    source_device: str
+    target_device: str
+    key: bytes = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -56,9 +76,12 @@ class Assertion:
 _DOMAIN_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _RP_ID = re.compile(rf"(?:{_DOMAIN_LABEL}\.)+[a-z](?:[a-z0-9-]{{0,61}}[a-z0-9])?")
 _TYPES = {"register": "webauthn.create", "assert": "webauthn.get"}
-_DEVICE_FLAGS = 0x05  # UP and UV are required. BE and BS are clear.
+_VERIFICATION_FLAGS = 0x05  # UP and UV are required.
+_BACKUP_ELIGIBLE = 0x08
+_BACKED_UP = 0x10
 _ATTESTED_CREDENTIAL = 0x40
 _KEY_PURPOSE = "openwallet/passkey/es256/v1"
+_SYNC_PURPOSE = "openwallet/passkey/sync/es256/v1"
 
 
 def _base64url(raw: bytes) -> str:
@@ -88,12 +111,22 @@ def _unique_fields(pairs: list) -> dict:
     return fields
 
 
-def _validate(operation: str, ceremony: Ceremony) -> None:
+def _valid_scope(scope: PasskeyScope) -> bool:
+    return (_usable_identifier(scope.tenant) and _usable_identifier(scope.account)
+            and _origin_matches(scope.origin, scope.rp_id)
+            and type(scope.user_handle) is bytes and 1 <= len(scope.user_handle) <= 64)
+
+
+def _require_id(credential_id: bytes) -> None:
+    if type(credential_id) is not bytes or len(credential_id) != 32:
+        raise PasskeyError("credential-unavailable")
+
+
+def _validate(operation: str, ceremony: Ceremony) -> PasskeyScope:
     if type(ceremony) is not Ceremony:
         raise PasskeyError("invalid-ceremony")
-    if (not _usable_identifier(ceremony.tenant) or not _usable_identifier(ceremony.account)
-            or not _origin_matches(ceremony.origin, ceremony.rp_id)
-            or type(ceremony.user_handle) is not bytes or not 1 <= len(ceremony.user_handle) <= 64
+    scope = PasskeyScope(ceremony.tenant, ceremony.account, ceremony.rp_id, ceremony.origin, ceremony.user_handle)
+    if (not _valid_scope(scope)
             or type(ceremony.challenge) is not bytes or len(ceremony.challenge) != 32
             or type(ceremony.client_data_json) is not bytes or not 1 <= len(ceremony.client_data_json) <= 4096):
         raise PasskeyError("invalid-ceremony")
@@ -106,92 +139,204 @@ def _validate(operation: str, ceremony: Ceremony) -> None:
             or client_data.get("challenge") != _base64url(ceremony.challenge)
             or client_data.get("crossOrigin", False) is not False):
         raise PasskeyError("invalid-client-data")
+    return scope
 
 
-def _authenticator_data(rp_id: str, *, registration: bool = False) -> bytes:
-    flags = _DEVICE_FLAGS | (_ATTESTED_CREDENTIAL if registration else 0)
+def _authenticator_data(rp_id: str, backed_up: bool | None, *, registration: bool = False) -> bytes:
+    flags = _VERIFICATION_FLAGS | (_ATTESTED_CREDENTIAL if registration else 0)
+    if backed_up is not None:
+        flags |= _BACKUP_ELIGIBLE
+    if backed_up:
+        flags |= _BACKED_UP
     # This reference uses the WebAuthn no-counter profile.
     return hashlib.sha256(rp_id.encode("ascii")).digest() + bytes([flags]) + bytes(4)
 
 
-def _attestation(key: ec.EllipticCurvePrivateKey, credential_id: bytes, rp_id: str) -> bytes:
+def _attestation(key: ec.EllipticCurvePrivateKey, credential_id: bytes, rp_id: str, backed_up: bool | None) -> bytes:
     public = key.public_key().public_numbers()
     # Fixed CBOR map for the public COSE EC2 / ES256 / P-256 key.
     cose = bytes.fromhex("a5010203262001215820") + public.x.to_bytes(32, "big")
     cose += bytes.fromhex("225820") + public.y.to_bytes(32, "big")
-    auth_data = _authenticator_data(rp_id, registration=True) + bytes(16)
+    auth_data = _authenticator_data(rp_id, backed_up, registration=True) + bytes(16)
     auth_data += len(credential_id).to_bytes(2, "big") + credential_id + cose
     # Fixed CBOR map for fmt="none", attStmt={}, authData=bstr.
     return bytes.fromhex("a363666d74646e6f6e656761747453746d74a068617574684461746158") + bytes([len(auth_data)]) + auth_data
 
 
-def _binding(ceremony: Ceremony, credential_id: bytes) -> bytes:
-    return rfc8785.dumps([_KEY_PURPOSE, ceremony.tenant, ceremony.account, ceremony.rp_id,
-                          ceremony.origin, _base64url(ceremony.user_handle), _base64url(credential_id)])
+def _scope_fields(scope: PasskeyScope, credential_id: bytes) -> list[str]:
+    return [scope.tenant, scope.account, scope.rp_id, scope.origin,
+            _base64url(scope.user_handle), _base64url(credential_id)]
+
+
+def _binding(scope: PasskeyScope, credential_id: bytes, backed_up: bool | None, device: str | None) -> bytes:
+    fields = [_KEY_PURPOSE, *_scope_fields(scope, credential_id)]
+    if backed_up is not None:
+        fields.extend(["sync-eligible", device, backed_up])
+    return rfc8785.dumps(fields)
+
+
+def _sync_binding(scope: PasskeyScope, credential_id: bytes, source: str, target: str) -> bytes:
+    return rfc8785.dumps([_SYNC_PURPOSE, source, target, *_scope_fields(scope, credential_id)])
+
+
+def _seal(cipher: AESGCM, data: bytes, binding: bytes) -> bytes:
+    nonce = secrets.token_bytes(12)
+    return nonce + cipher.encrypt(nonce, data, binding)
+
+
+def _open_key(cipher: AESGCM, sealed: bytes, binding: bytes) -> ec.EllipticCurvePrivateKey:
+    if type(sealed) is not bytes or not 28 < len(sealed) <= 512:
+        raise PasskeyError("credential-unavailable")
+    try:
+        private_key = cipher.decrypt(sealed[:12], sealed[12:], binding)
+        key = serialization.load_der_private_key(private_key, password=None)
+    except (ValueError, InvalidTag, UnsupportedAlgorithm):
+        raise PasskeyError("credential-unavailable") from None
+    if not isinstance(key, ec.EllipticCurvePrivateKey) or not isinstance(key.curve, ec.SECP256R1):
+        raise PasskeyError("credential-unavailable")
+    return key
+
+
+def _private_bytes(key: ec.EllipticCurvePrivateKey) -> bytes:
+    return key.private_bytes(serialization.Encoding.DER, serialization.PrivateFormat.PKCS8,
+                             serialization.NoEncryption())
+
+
+def _require_approval(confirm: Callable, *request) -> None:
+    try:
+        approved = confirm(*request)
+    except Exception:
+        raise PasskeyError("user-verification-required") from None
+    if approved is not True:
+        raise PasskeyError("user-verification-required")
+
+
+def _channels(device: str | None, channels: tuple[SyncChannel, ...],
+              storage_key: bytes) -> dict[tuple[str, str, str, str], AESGCM]:
+    if type(channels) is not tuple or len(channels) > 16 or (device is not None and not _usable_identifier(device)):
+        raise PasskeyError("invalid-sync-configuration")
+    result = {}
+    keys = {storage_key}
+    for channel in channels:
+        if type(channel) is not SyncChannel:
+            raise PasskeyError("invalid-sync-configuration")
+        name = (channel.tenant, channel.account, channel.source_device, channel.target_device)
+        if (not all(_usable_identifier(part) for part in name) or channel.source_device == channel.target_device
+                or device not in name[2:] or name in result
+                or type(channel.key) is not bytes or len(channel.key) != 32 or channel.key in keys):
+            raise PasskeyError("invalid-sync-configuration")
+        keys.add(channel.key)
+        result[name] = AESGCM(channel.key)
+    return result
 
 
 class PasskeyWallet:
-    """Store keys in a wallet-owned database using a device-supplied local key.
+    """Wallet-local ES256 credentials with optional explicitly paired sync.
 
-    confirm_user must verify presence and the local user for the exact immutable
-    operation and return literal True only upon approval. The wallet database,
-    storage key, and callback are trusted local inputs.
+    Both callbacks run inside the trusted platform adapter. Verify the local
+    holder and the exact action before returning literal True. For an eligible
+    registration confirm_user receives "register-sync" instead of "register".
+    confirm_sync receives the direction, scope, credential ID, and peer device.
     """
 
     def __init__(self, database: Path, *, storage_key: bytes,
-                 confirm_user: Callable[[str, Ceremony, bytes | None], bool]):
+                 confirm_user: Callable[[str, Ceremony, bytes | None], bool],
+                 device: str | None = None, sync_channels: tuple[SyncChannel, ...] = (),
+                 confirm_sync: Callable[[str, PasskeyScope, bytes, str], bool] | None = None):
         if type(storage_key) is not bytes or len(storage_key) != 32 or not callable(confirm_user):
             raise PasskeyError("invalid-wallet-configuration")
+        if sync_channels and not callable(confirm_sync):
+            raise PasskeyError("invalid-sync-configuration")
         self._database = database
         self._cipher = AESGCM(storage_key)
         self._confirm_user = confirm_user
+        self._device = device
+        self._sync_channels = _channels(device, sync_channels, storage_key)
+        self._confirm_sync = confirm_sync
         with closing(sqlite3.connect(self._database)) as connection, connection:
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS passkeys (id BLOB PRIMARY KEY NOT NULL, wrapped_key BLOB NOT NULL) STRICT"
             )
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS passkey_backup (
+                    id BLOB PRIMARY KEY NOT NULL REFERENCES passkeys(id),
+                    backed_up INTEGER NOT NULL CHECK (backed_up IN (0, 1))
+                ) STRICT
+            """)
 
-    def _approve(self, operation: str, ceremony: Ceremony, credential_id: bytes | None) -> None:
+    def _store(self, scope: PasskeyScope, credential_id: bytes,
+               key: ec.EllipticCurvePrivateKey, backed_up: bool | None) -> None:
+        wrapped = _seal(self._cipher, _private_bytes(key), _binding(scope, credential_id, backed_up, self._device))
         try:
-            approved = self._confirm_user(operation, ceremony, credential_id)
-        except Exception:
-            raise PasskeyError("user-verification-required") from None
-        if approved is not True:
-            raise PasskeyError("user-verification-required")
+            with closing(sqlite3.connect(self._database)) as connection, connection:
+                connection.execute("PRAGMA foreign_keys = ON")
+                connection.execute("INSERT INTO passkeys (id, wrapped_key) VALUES (?, ?)", (credential_id, wrapped))
+                if backed_up is not None:
+                    connection.execute("INSERT INTO passkey_backup (id, backed_up) VALUES (?, ?)",
+                                       (credential_id, int(backed_up)))
+        except sqlite3.IntegrityError:
+            raise PasskeyError("credential-already-present") from None
 
-    def register(self, ceremony: Ceremony) -> Registration:
-        _validate("register", ceremony)
-        self._approve("register", ceremony, None)
+    def _load(self, credential_id: bytes) -> tuple[bytes, bool | None]:
+        with closing(sqlite3.connect(self._database)) as connection:
+            row = connection.execute("""
+                SELECT p.wrapped_key, b.backed_up FROM passkeys p
+                LEFT JOIN passkey_backup b USING (id) WHERE p.id = ?
+            """, (credential_id,)).fetchone()
+        if row is None:
+            raise PasskeyError("credential-unavailable")
+        return row[0], None if row[1] is None else bool(row[1])
+
+    def register(self, ceremony: Ceremony, *, sync_eligible: bool = False) -> Registration:
+        scope = _validate("register", ceremony)
+        if type(sync_eligible) is not bool:
+            raise PasskeyError("invalid-sync-configuration")
+        if sync_eligible and not any(
+            (tenant, account, source) == (scope.tenant, scope.account, self._device)
+            for tenant, account, source, _ in self._sync_channels
+        ):
+            raise PasskeyError("sync-not-authorized")
+        _require_approval(self._confirm_user, "register-sync" if sync_eligible else "register", ceremony, None)
         key = ec.generate_private_key(ec.SECP256R1())
         credential_id = secrets.token_bytes(32)
-        nonce = secrets.token_bytes(12)
-        private_key = key.private_bytes(serialization.Encoding.DER, serialization.PrivateFormat.PKCS8,
-                                        serialization.NoEncryption())
-        wrapped = nonce + self._cipher.encrypt(nonce, private_key, _binding(ceremony, credential_id))
-        attestation = _attestation(key, credential_id, ceremony.rp_id)
-        with closing(sqlite3.connect(self._database)) as connection, connection:
-            connection.execute("INSERT INTO passkeys (id, wrapped_key) VALUES (?, ?)", (credential_id, wrapped))
+        backed_up = False if sync_eligible else None
+        attestation = _attestation(key, credential_id, scope.rp_id, backed_up)
+        self._store(scope, credential_id, key, backed_up)
         return Registration(credential_id, ceremony.client_data_json, attestation)
 
     def get_assertion(self, ceremony: Ceremony, credential_id: bytes) -> Assertion:
-        _validate("assert", ceremony)
-        if type(credential_id) is not bytes or len(credential_id) != 32:
-            raise PasskeyError("credential-unavailable")
-        self._approve("assert", ceremony, credential_id)
-        with closing(sqlite3.connect(self._database)) as connection:
-            row = connection.execute("SELECT wrapped_key FROM passkeys WHERE id = ?", (credential_id,)).fetchone()
-        if row is None:
-            raise PasskeyError("credential-unavailable")
-        key = self._unwrap(ceremony, credential_id, row[0])
-        auth_data = _authenticator_data(ceremony.rp_id)
+        scope = _validate("assert", ceremony)
+        _require_id(credential_id)
+        _require_approval(self._confirm_user, "assert", ceremony, credential_id)
+        wrapped, backed_up = self._load(credential_id)
+        key = _open_key(self._cipher, wrapped, _binding(scope, credential_id, backed_up, self._device))
+        auth_data = _authenticator_data(scope.rp_id, backed_up)
         signature = key.sign(auth_data + hashlib.sha256(ceremony.client_data_json).digest(), ec.ECDSA(hashes.SHA256()))
-        return Assertion(credential_id, ceremony.client_data_json, auth_data, signature, ceremony.user_handle)
+        return Assertion(credential_id, ceremony.client_data_json, auth_data, signature, scope.user_handle)
 
-    def _unwrap(self, ceremony: Ceremony, credential_id: bytes, wrapped: bytes) -> ec.EllipticCurvePrivateKey:
-        try:
-            private_key = self._cipher.decrypt(wrapped[:12], wrapped[12:], _binding(ceremony, credential_id))
-            key = serialization.load_der_private_key(private_key, password=None)
-        except (ValueError, InvalidTag, UnsupportedAlgorithm):
-            raise PasskeyError("credential-unavailable") from None
-        if not isinstance(key, ec.EllipticCurvePrivateKey) or not isinstance(key.curve, ec.SECP256R1):
-            raise PasskeyError("credential-unavailable")
-        return key
+    def _sync_envelope(self, scope: PasskeyScope, credential_id: bytes,
+                       source: str | None, target: str | None) -> tuple[AESGCM, bytes]:
+        if type(scope) is not PasskeyScope or not _valid_scope(scope):
+            raise PasskeyError("invalid-sync-scope")
+        _require_id(credential_id)
+        if not _usable_identifier(source) or not _usable_identifier(target):
+            raise PasskeyError("sync-not-authorized")
+        cipher = self._sync_channels.get((scope.tenant, scope.account, source, target))
+        if cipher is None:
+            raise PasskeyError("sync-not-authorized")
+        return cipher, _sync_binding(scope, credential_id, source, target)
+
+    def export_for_sync(self, scope: PasskeyScope, credential_id: bytes, target_device: str) -> bytes:
+        cipher, binding = self._sync_envelope(scope, credential_id, self._device, target_device)
+        wrapped, backed_up = self._load(credential_id)
+        if backed_up is None:
+            raise PasskeyError("credential-device-bound")
+        _require_approval(self._confirm_sync, "send", scope, credential_id, target_device)
+        key = _open_key(self._cipher, wrapped, _binding(scope, credential_id, backed_up, self._device))
+        return _seal(cipher, _private_bytes(key), binding)
+
+    def import_from_sync(self, scope: PasskeyScope, credential_id: bytes, source_device: str, sealed: bytes) -> None:
+        cipher, binding = self._sync_envelope(scope, credential_id, source_device, self._device)
+        _require_approval(self._confirm_sync, "receive", scope, credential_id, source_device)
+        key = _open_key(cipher, sealed, binding)
+        self._store(scope, credential_id, key, True)
