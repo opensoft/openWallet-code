@@ -72,3 +72,39 @@ trusted endpoints and does not distribute, recover, or remotely revoke
 device keys. A recipient that already imported a key has its own local copy.
 Native enrollment, transport, recovery, and device removal qualification
 remain open. No part of this flow depends on openPass.
+
+## Approved exchange and recovery reference
+
+An exchange grant authorizes one eligible passkey, one operation, and two
+exact wallet endpoints in the same tenant. The trusted local adapter supplies
+the grant and a fresh, independent 256-bit key to the approved endpoints.
+The source and destination keep distinct local storage keys. Each endpoint
+verifies its holder and separately approves the exact exchange. The approval
+callback receives the exchange metadata without the exchange key. Both wallets
+check the SHA-256 fingerprint of the expected public key in DER SPKI form.
+
+- Sharing lets an approved recipient in the same provider use the same
+  relying-party account. It preserves the credential ID, origin, and site
+  user handle. It creates an independent copy that the recipient controls.
+- Transfer installs an encrypted copy in a different reference provider
+  instance for the same holder. The source retains its original. Lifecycle
+  controls and FIDO Credential Exchange interoperability need separate work.
+- Recovery prepares an encrypted package for a specific preauthorized
+  replacement before loss. A storage relay can retain the ciphertext. The
+  holder must independently retain the protected replacement enrollment and
+  exchange key. A replacement can import without the source wallet or its
+  storage key.
+
+Device-bound passkeys are refused and require new relying-party enrollment on
+the new device. Never send the exchange key with the packet to the relay. The
+recipient authenticates the packet and rewraps it in its own protected wallet.
+The receipt commits in the same transaction as import. Retry with the same
+packet and grant. The wallet reports an existing import without overwriting,
+refuses a different packet for a consumed grant, and declines to recreate a
+copy removed after import. Each action yields only ciphertext or a bounded
+result. An already accepted copy remains separately controlled by its holder.
+
+This development reference uses in-process trusted adapters and preconfigured
+grants. It needs platform enrollment, secure key delivery and recovery UX,
+native verification, and interoperable exchange qualification. Standalone
+openPass is independent of the reference and passkey keys remain in openWallet.

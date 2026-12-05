@@ -6,7 +6,7 @@ adapter must establish both and verify the browser's context before invoking it.
 import base64
 from collections.abc import Callable
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import json
 from pathlib import Path
@@ -43,6 +43,30 @@ class SyncChannel:
     account: str
     source_device: str
     target_device: str
+    key: bytes = field(repr=False)
+
+
+@dataclass(frozen=True)
+class WalletEndpoint:
+    provider: str
+    device: str
+
+
+@dataclass(frozen=True)
+class PasskeyExchange:
+    identifier: str
+    operation: str
+    source: WalletEndpoint
+    recipient: WalletEndpoint
+    scope: PasskeyScope
+    recipient_account: str
+    credential_id: bytes
+    public_key_sha256: bytes
+
+
+@dataclass(frozen=True)
+class ExchangeGrant:
+    exchange: PasskeyExchange
     key: bytes = field(repr=False)
 
 
@@ -230,6 +254,56 @@ def _channels(device: str | None, channels: tuple[SyncChannel, ...],
     return result
 
 
+def _valid_endpoint(endpoint: WalletEndpoint) -> bool:
+    return type(endpoint) is WalletEndpoint and _usable_identifier(endpoint.provider) and _usable_identifier(endpoint.device)
+
+
+def _valid_exchange(exchange: PasskeyExchange) -> bool:
+    if (type(exchange) is not PasskeyExchange or not _usable_identifier(exchange.identifier)
+            or not _valid_endpoint(exchange.source) or not _valid_endpoint(exchange.recipient)
+            or exchange.source == exchange.recipient or type(exchange.scope) is not PasskeyScope
+            or not _valid_scope(exchange.scope) or not _usable_identifier(exchange.recipient_account)
+            or type(exchange.credential_id) is not bytes or len(exchange.credential_id) != 32
+            or type(exchange.public_key_sha256) is not bytes or len(exchange.public_key_sha256) != 32):
+        return False
+    rules = {"share": (True, False), "transfer": (False, True), "recover": (True, True)}
+    relationship = (exchange.source.provider == exchange.recipient.provider,
+                    exchange.scope.account == exchange.recipient_account)
+    return type(exchange.operation) is str and rules.get(exchange.operation) == relationship
+
+
+def _exchanges(endpoint: WalletEndpoint | None, grants: tuple[ExchangeGrant, ...],
+               reserved_keys: set[bytes]) -> dict[str, tuple[PasskeyExchange, AESGCM]]:
+    if type(grants) is not tuple or len(grants) > 16:
+        raise PasskeyError("invalid-exchange-configuration")
+    result = {}
+    keys = set(reserved_keys)
+    for grant in grants:
+        if type(grant) is not ExchangeGrant or not _valid_exchange(grant.exchange):
+            raise PasskeyError("invalid-exchange-configuration")
+        exchange = grant.exchange
+        if (endpoint not in (exchange.source, exchange.recipient) or exchange.identifier in result
+                or type(grant.key) is not bytes or len(grant.key) != 32 or grant.key in keys):
+            raise PasskeyError("invalid-exchange-configuration")
+        keys.add(grant.key)
+        result[exchange.identifier] = (exchange, AESGCM(grant.key))
+    return result
+
+
+def _exchange_binding(exchange: PasskeyExchange) -> bytes:
+    return rfc8785.dumps([
+        "openwallet/passkey/exchange/es256/v1", exchange.identifier, exchange.operation,
+        exchange.source.provider, exchange.source.device, exchange.recipient.provider, exchange.recipient.device,
+        *_scope_fields(exchange.scope, exchange.credential_id), exchange.recipient_account, _base64url(exchange.public_key_sha256),
+    ])
+
+
+def _verify_exchange_key(exchange: PasskeyExchange, key: ec.EllipticCurvePrivateKey) -> None:
+    public = key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    if hashlib.sha256(public).digest() != exchange.public_key_sha256:
+        raise PasskeyError("credential-unavailable")
+
+
 class PasskeyWallet:
     """Wallet-local ES256 credentials with optional explicitly paired sync.
 
@@ -237,12 +311,15 @@ class PasskeyWallet:
     holder and the exact action before returning literal True. For an eligible
     registration confirm_user receives "register-sync" instead of "register".
     confirm_sync receives the direction, scope, credential ID, and peer device.
+    confirm_exchange receives the direction and authenticated exchange metadata.
     """
 
     def __init__(self, database: Path, *, storage_key: bytes,
                  confirm_user: Callable[[str, Ceremony, bytes | None], bool],
                  device: str | None = None, sync_channels: tuple[SyncChannel, ...] = (),
-                 confirm_sync: Callable[[str, PasskeyScope, bytes, str], bool] | None = None):
+                 confirm_sync: Callable[[str, PasskeyScope, bytes, str], bool] | None = None,
+                 provider: str = "openWallet", exchange_grants: tuple[ExchangeGrant, ...] = (),
+                 confirm_exchange: Callable[[str, PasskeyExchange], bool] | None = None):
         if type(storage_key) is not bytes or len(storage_key) != 32 or not callable(confirm_user):
             raise PasskeyError("invalid-wallet-configuration")
         if sync_channels and not callable(confirm_sync):
@@ -253,6 +330,11 @@ class PasskeyWallet:
         self._device = device
         self._sync_channels = _channels(device, sync_channels, storage_key)
         self._confirm_sync = confirm_sync
+        if not _usable_identifier(provider) or (exchange_grants and not callable(confirm_exchange)):
+            raise PasskeyError("invalid-exchange-configuration")
+        self._endpoint = WalletEndpoint(provider, device) if device is not None else None
+        self._exchange_grants = _exchanges(self._endpoint, exchange_grants, {storage_key, *(c.key for c in sync_channels)})
+        self._confirm_exchange = confirm_exchange
         with closing(sqlite3.connect(self._database)) as connection, connection:
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS passkeys (id BLOB PRIMARY KEY NOT NULL, wrapped_key BLOB NOT NULL) STRICT"
@@ -263,19 +345,48 @@ class PasskeyWallet:
                     backed_up INTEGER NOT NULL CHECK (backed_up IN (0, 1))
                 ) STRICT
             """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS passkey_exchange_receipts (
+                    identifier TEXT PRIMARY KEY NOT NULL, credential BLOB NOT NULL, digest BLOB NOT NULL
+                ) STRICT
+            """)
 
-    def _store(self, scope: PasskeyScope, credential_id: bytes,
-               key: ec.EllipticCurvePrivateKey, backed_up: bool | None) -> None:
+    def _store(self, scope: PasskeyScope, credential_id: bytes, key: ec.EllipticCurvePrivateKey,
+               backed_up: bool | None, *, receipt: tuple[str, bytes] | None = None) -> bool:
         wrapped = _seal(self._cipher, _private_bytes(key), _binding(scope, credential_id, backed_up, self._device))
         try:
             with closing(sqlite3.connect(self._database)) as connection, connection:
                 connection.execute("PRAGMA foreign_keys = ON")
+                if receipt is not None:
+                    connection.execute("BEGIN IMMEDIATE")
+                    if self._recorded_exchange(connection, *receipt):
+                        return False
                 connection.execute("INSERT INTO passkeys (id, wrapped_key) VALUES (?, ?)", (credential_id, wrapped))
                 if backed_up is not None:
                     connection.execute("INSERT INTO passkey_backup (id, backed_up) VALUES (?, ?)",
                                        (credential_id, int(backed_up)))
+                if receipt is not None:
+                    identifier, digest = receipt
+                    connection.execute("INSERT INTO passkey_exchange_receipts VALUES (?, ?, ?)",
+                                       (identifier, credential_id, digest))
         except sqlite3.IntegrityError:
             raise PasskeyError("credential-already-present") from None
+        return True
+
+    @staticmethod
+    def _recorded_exchange(connection: sqlite3.Connection, identifier: str, digest: bytes) -> bool:
+        row = connection.execute("""
+            SELECT r.digest, p.id IS NOT NULL
+            FROM passkey_exchange_receipts r LEFT JOIN passkeys p ON p.id = r.credential
+            WHERE r.identifier = ?
+        """, (identifier,)).fetchone()
+        if row is None:
+            return False
+        if row[0] != digest:
+            raise PasskeyError("exchange-conflict")
+        if not row[1]:
+            raise PasskeyError("exchange-already-consumed")
+        return True
 
     def _load(self, credential_id: bytes) -> tuple[bytes, bool | None]:
         with closing(sqlite3.connect(self._database)) as connection:
@@ -340,3 +451,36 @@ class PasskeyWallet:
         _require_approval(self._confirm_sync, "receive", scope, credential_id, source_device)
         key = _open_key(cipher, sealed, binding)
         self._store(scope, credential_id, key, True)
+
+    def _exchange(self, identifier: str, direction: str) -> tuple[PasskeyExchange, AESGCM]:
+        if not _usable_identifier(identifier):
+            raise PasskeyError("exchange-not-authorized")
+        grant = self._exchange_grants.get(identifier)
+        if grant is None:
+            raise PasskeyError("exchange-not-authorized")
+        exchange, cipher = grant
+        endpoint = exchange.source if direction == "send" else exchange.recipient
+        if endpoint != self._endpoint:
+            raise PasskeyError("exchange-not-authorized")
+        return exchange, cipher
+
+    def export_exchange(self, identifier: str) -> bytes:
+        exchange, cipher = self._exchange(identifier, "send")
+        wrapped, backed_up = self._load(exchange.credential_id)
+        if backed_up is None:
+            raise PasskeyError("credential-device-bound")
+        _require_approval(self._confirm_exchange, "send", exchange)
+        local_binding = _binding(exchange.scope, exchange.credential_id, backed_up, self._device)
+        key = _open_key(self._cipher, wrapped, local_binding)
+        _verify_exchange_key(exchange, key)
+        return _seal(cipher, _private_bytes(key), _exchange_binding(exchange))
+
+    def import_exchange(self, identifier: str, sealed: bytes) -> str:
+        exchange, cipher = self._exchange(identifier, "receive")
+        _require_approval(self._confirm_exchange, "receive", exchange)
+        key = _open_key(cipher, sealed, _exchange_binding(exchange))
+        _verify_exchange_key(exchange, key)
+        scope = replace(exchange.scope, account=exchange.recipient_account)
+        receipt = (exchange.identifier, hashlib.sha256(sealed).digest())
+        inserted = self._store(scope, exchange.credential_id, key, True, receipt=receipt)
+        return "imported" if inserted else "already-imported"
