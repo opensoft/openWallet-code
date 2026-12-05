@@ -1,4 +1,5 @@
 import base64
+from contextlib import closing
 from dataclasses import replace
 import hashlib
 import io
@@ -11,7 +12,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 import pytest
 
-from openwallet_runtime.passkeys import Ceremony, PasskeyError, PasskeyWallet
+from openwallet_runtime.passkeys import Ceremony, PasskeyError, PasskeyScope, PasskeyWallet, SyncChannel
 
 
 def ceremony(operation, *, tenant="tenant-a", account="account-a", origin="https://login.example.test",
@@ -177,3 +178,137 @@ def test_copying_encrypted_storage_to_another_key_or_credential_fails(tmp_path):
                            (first.credential_id, second.credential_id))
     with pytest.raises(PasskeyError, match="credential-unavailable"):
         wallet.get_assertion(ceremony("get"), second.credential_id)
+
+@pytest.fixture
+def pairing(tmp_path):
+    return SyncChannel("tenant-a", "account-a", "device-a", "device-b", secrets.token_bytes(32))
+
+
+def open_device(tmp_path, channel, device, *, verification=lambda *_: True, confirmation=lambda *_: True,
+                storage_key=None):
+    return PasskeyWallet(tmp_path / (device + ".sqlite"), storage_key=storage_key or secrets.token_bytes(32),
+                         confirm_user=verification, device=device, sync_channels=(channel,), confirm_sync=confirmation)
+
+
+def test_eligible_key_signs_on_both_enrolled_devices(tmp_path, pairing):
+    decisions = []
+
+    def approve(*decision):
+        decisions.append(decision)
+        return True
+
+    source = open_device(tmp_path, pairing, "device-a", verification=approve, confirmation=approve)
+    target_key = secrets.token_bytes(32)
+    target = open_device(tmp_path, pairing, "device-b", confirmation=approve, storage_key=target_key)
+    create = ceremony("create")
+    registration = source.register(create, sync_eligible=True)
+    auth_data, credential_id, public_key = parse_attestation(registration.attestation_object)
+    assert auth_data[32] == 0x4D
+    scope = PasskeyScope(create.tenant, create.account, create.rp_id, create.origin, create.user_handle)
+
+    with pytest.raises(PasskeyError, match="credential-unavailable"):
+        target.get_assertion(ceremony("get"), credential_id)
+    packet = source.export_for_sync(scope, credential_id, "device-b")
+    with pytest.raises(ValueError):
+        serialization.load_der_private_key(packet, password=None)
+    target.import_from_sync(scope, credential_id, "device-a", packet)
+    assert decisions == [
+        ("register-sync", create, None),
+        ("send", scope, credential_id, "device-b"),
+        ("receive", scope, credential_id, "device-a"),
+    ]
+    with pytest.raises(PasskeyError, match="credential-already-present"):
+        target.import_from_sync(scope, credential_id, "device-a", packet)
+    target = open_device(tmp_path, pairing, "device-b", storage_key=target_key)
+    for device, expected_flags in [(source, 0x0D), (target, 0x1D)]:
+        request = ceremony("get")
+        assertion = device.get_assertion(request, credential_id)
+        assert assertion.authenticator_data[32] == expected_flags
+        public_key.verify(assertion.signature, assertion.authenticator_data + hashlib.sha256(request.client_data_json).digest(),
+                          ec.ECDSA(hashes.SHA256()))
+    with closing(sqlite3.connect(tmp_path / "device-b.sqlite")) as connection:
+        encrypted = connection.execute("SELECT wrapped_key FROM passkeys WHERE id = ?", (credential_id,)).fetchone()[0]
+        assert encrypted != packet
+        with pytest.raises(ValueError):
+            serialization.load_der_private_key(encrypted, password=None)
+
+
+def test_existing_device_bound_key_cannot_enter_sync_after_schema_upgrade(tmp_path, pairing):
+    source_db = tmp_path / "device-a.sqlite"
+    source_key = secrets.token_bytes(32)
+    initial = PasskeyWallet(source_db, storage_key=source_key, confirm_user=lambda *_: True)
+    registration = initial.register(ceremony("create"))
+    credential_id = registration.credential_id
+    with closing(sqlite3.connect(source_db)) as connection, connection:
+        connection.execute("DROP TABLE passkey_backup")
+    source = open_device(tmp_path, pairing, "device-a", storage_key=source_key)
+    target = open_device(tmp_path, pairing, "device-b")
+    scope = PasskeyScope("tenant-a", "account-a", "login.example.test", "https://login.example.test", b"site-user")
+
+    assert source.get_assertion(ceremony("get"), credential_id).authenticator_data[32] == 0x05
+    with pytest.raises(PasskeyError, match="credential-device-bound"):
+        source.export_for_sync(scope, credential_id, "device-b")
+    with pytest.raises(PasskeyError, match="credential-unavailable"):
+        target.get_assertion(ceremony("get"), credential_id)
+    # Changing the storage flag cannot promote an already wrapped device-bound key.
+    with closing(sqlite3.connect(source_db)) as connection, connection:
+        connection.execute("INSERT INTO passkey_backup VALUES (?, 0)", (credential_id,))
+    with pytest.raises(PasskeyError, match="credential-unavailable"):
+        source.export_for_sync(scope, credential_id, "device-b")
+
+
+def test_sync_requires_current_pair_scope_consent_and_authenticated_packet(tmp_path, pairing):
+    allowed = set()
+
+    def confirm(operation, *_):
+        return operation in allowed
+
+    source_key = secrets.token_bytes(32)
+    source = open_device(tmp_path, pairing, "device-a", confirmation=confirm, storage_key=source_key)
+    target = open_device(tmp_path, pairing, "device-b", confirmation=confirm)
+    registration = source.register(ceremony("create"), sync_eligible=True)
+    credential_id = registration.credential_id
+    scope = PasskeyScope("tenant-a", "account-a", "login.example.test", "https://login.example.test", b"site-user")
+    with pytest.raises(PasskeyError, match="user-verification-required"):
+        source.export_for_sync(scope, credential_id, "device-b")
+    allowed.add("send")
+    with pytest.raises(PasskeyError, match="sync-not-authorized"):
+        source.export_for_sync(scope, credential_id, "device-c")
+    with pytest.raises(PasskeyError, match="sync-not-authorized"):
+        source.export_for_sync(replace(scope, account="another"), credential_id, "device-b")
+    packet = source.export_for_sync(scope, credential_id, "device-b")
+    with pytest.raises(PasskeyError, match="user-verification-required"):
+        target.import_from_sync(scope, credential_id, "device-a", packet)
+    allowed.add("receive")
+
+    for bad_id, context, blob in [
+        (credential_id, replace(scope, origin="https://login.example.test:9443"), packet),
+        (credential_id, replace(scope, user_handle=b"someone-else"), packet),
+        (secrets.token_bytes(32), scope, packet),
+        (credential_id, scope, packet[:-1] + bytes([packet[-1] ^ 1])),
+    ]:
+        with pytest.raises(PasskeyError, match="credential-unavailable"):
+            target.import_from_sync(context, bad_id, "device-a", blob)
+    with pytest.raises(PasskeyError, match="sync-not-authorized"):
+        target.import_from_sync(scope, credential_id, "device-c", packet)
+    with pytest.raises(PasskeyError, match="sync-not-authorized"):
+        target.import_from_sync(replace(scope, tenant="another"), credential_id, "device-a", packet)
+    other = open_device(tmp_path, replace(pairing, target_device="device-c"), "device-c")
+    with pytest.raises(PasskeyError, match="credential-unavailable"):
+        other.import_from_sync(scope, credential_id, "device-a", packet)
+
+    current = PasskeyWallet(tmp_path / "device-a.sqlite", device="device-a", storage_key=source_key,
+                            confirm_user=lambda *_: True)
+    with pytest.raises(PasskeyError, match="sync-not-authorized"):
+        current.export_for_sync(scope, credential_id, "device-b")
+    with pytest.raises(PasskeyError, match="sync-not-authorized"):
+        current.register(ceremony("create"), sync_eligible=True)
+
+
+def test_pair_key_must_be_distinct_from_local_storage_and_needs_sync_consent(tmp_path, pairing):
+    database = tmp_path / "wallet.sqlite"
+    pg = {"device": "device-a", "sync_channels": (pairing,), "confirm_user": lambda *_: True}
+    with pytest.raises(PasskeyError, match="invalid-sync-configuration"):
+        PasskeyWallet(database, **pg, storage_key=secrets.token_bytes(32))
+    with pytest.raises(PasskeyError, match="invalid-sync-configuration"):
+        PasskeyWallet(database, **pg, storage_key=pairing.key, confirm_sync=lambda *_: True)
