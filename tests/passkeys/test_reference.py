@@ -12,7 +12,9 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 import pytest
 
-from openwallet_runtime.passkeys import Ceremony, PasskeyError, PasskeyScope, PasskeyWallet, SyncChannel
+from openwallet_runtime.passkeys import (
+    Ceremony, ExchangeGrant, PasskeyError, PasskeyExchange, PasskeyScope, PasskeyWallet, SyncChannel, WalletEndpoint,
+)
 
 
 def ceremony(operation, *, tenant="tenant-a", account="account-a", origin="https://login.example.test",
@@ -312,3 +314,145 @@ def test_pair_key_must_be_distinct_from_local_storage_and_needs_sync_consent(tmp
         PasskeyWallet(database, **pg, storage_key=secrets.token_bytes(32))
     with pytest.raises(PasskeyError, match="invalid-sync-configuration"):
         PasskeyWallet(database, **pg, storage_key=pairing.key, confirm_sync=lambda *_: True)
+
+def prepared_exchange(tmp_path, pairing, operation, recipient_provider, recipient_account):
+    source_key = secrets.token_bytes(32)
+    source = open_device(tmp_path, pairing, "device-a", storage_key=source_key)
+    registration = source.register(ceremony("create"), sync_eligible=True)
+    _, _, public = parse_attestation(registration.attestation_object)
+    fingerprint = hashlib.sha256(public.public_bytes(serialization.Encoding.DER,
+                                                       serialization.PublicFormat.SubjectPublicKeyInfo)).digest()
+    request = PasskeyExchange(
+        "fixture-exchange", operation, WalletEndpoint("openWallet", "device-a"),
+        WalletEndpoint(recipient_provider, "replacement"), PasskeyScope(
+            "tenant-a", "account-a", "login.example.test", "https://login.example.test", b"site-user"),
+        recipient_account, registration.credential_id, fingerprint,
+    )
+    return registration, ExchangeGrant(request, secrets.token_bytes(32)), source_key
+
+
+def exchange_wallet(path, endpoint, grant, *, storage_key=None, confirm=lambda *_: True):
+    return PasskeyWallet(path, device=endpoint.device, provider=endpoint.provider,
+                         storage_key=storage_key or secrets.token_bytes(32), confirm_user=lambda *_: True,
+                         exchange_grants=(grant,), confirm_exchange=confirm)
+
+
+@pytest.mark.parametrize(("operation", "provider", "account"), [
+    ("share", "openWallet", "family-recipient"),
+    ("transfer", "fixture-provider", "account-a"),
+    ("recover", "openWallet", "account-a"),
+])
+def test_exchange_keeps_the_original_relying_party_registration(tmp_path, pairing, operation, provider, account):
+    registration, grant, source_key = prepared_exchange(tmp_path, pairing, operation, provider, account)
+    exchange = grant.exchange
+    source_db = tmp_path / "device-a.sqlite"
+    target_db = tmp_path / "target.sqlite"
+    decisions = []
+
+    def approve(direction, requested):
+        assert isinstance(requested, PasskeyExchange)
+        assert not hasattr(requested, "key")
+        decisions.append((direction, requested))
+        return True
+
+    source = exchange_wallet(source_db, exchange.source, grant, storage_key=source_key, confirm=approve)
+    target_key = secrets.token_bytes(32)
+    target = exchange_wallet(target_db, exchange.recipient, grant, storage_key=target_key, confirm=approve)
+    packet = source.export_exchange(exchange.identifier)
+    alternate_packet = source.export_exchange(exchange.identifier)
+    with pytest.raises(ValueError):
+        serialization.load_der_private_key(packet, password=None)
+    with pytest.raises(PasskeyError, match="exchange-not-authorized"):
+        target.export_exchange(exchange.identifier)
+    with pytest.raises(PasskeyError, match="exchange-not-authorized"):
+        source.import_exchange(exchange.identifier, packet)
+
+    if operation == "recover":
+        # The backup package and a preauthorized replacement survive loss of the source wallet.
+        source_db.unlink()
+        del source, source_key
+    else:
+        assert source.get_assertion(ceremony("get"), registration.credential_id).credential_id == registration.credential_id
+    assert target.import_exchange(exchange.identifier, packet) == "imported"
+    target = exchange_wallet(target_db, exchange.recipient, grant, storage_key=target_key, confirm=approve)
+    assert target.import_exchange(exchange.identifier, packet) == "already-imported"
+    with pytest.raises(PasskeyError, match="exchange-conflict"):
+        target.import_exchange(exchange.identifier, alternate_packet)
+    assert decisions == [("send", exchange), ("send", exchange), ("receive", exchange),
+                         ("receive", exchange), ("receive", exchange)]
+
+    request = ceremony("get", account=account)
+    assertion = target.get_assertion(request, registration.credential_id)
+    _, credential_id, public_key = parse_attestation(registration.attestation_object)
+    assert assertion.credential_id == credential_id
+    assert assertion.user_handle == exchange.scope.user_handle
+    assert assertion.authenticator_data[32] == 0x1D
+    public_key.verify(assertion.signature, assertion.authenticator_data + hashlib.sha256(request.client_data_json).digest(),
+                      ec.ECDSA(hashes.SHA256()))
+    with pytest.raises(PasskeyError, match="credential-unavailable"):
+        target.get_assertion(ceremony("get", user_handle=b"unrelated-site-user", account=account), credential_id)
+    if operation == "share":
+        with pytest.raises(PasskeyError, match="credential-unavailable"):
+            target.get_assertion(ceremony("get"), credential_id)
+
+
+def test_exchange_denies_missing_approval_scope_substitution_and_ineligible_keys(tmp_path, pairing):
+    registration, grant, source_key = prepared_exchange(tmp_path, pairing, "recover", "openWallet", "account-a")
+    exchange = grant.exchange
+    source_db = tmp_path / "device-a.sqlite"
+    target_db = tmp_path / "target.sqlite"
+    source = exchange_wallet(source_db, exchange.source, grant, storage_key=source_key)
+    with pytest.raises(PasskeyError, match="user-verification-required"):
+        denied = exchange_wallet(source_db, exchange.source, grant, storage_key=source_key, confirm=lambda *_: False)
+        denied.export_exchange(exchange.identifier)
+    wrong_public = replace(grant, exchange=replace(exchange, public_key_sha256=secrets.token_bytes(32)))
+    wrong_source = exchange_wallet(source_db, exchange.source, wrong_public, storage_key=source_key)
+    with pytest.raises(PasskeyError, match="credential-unavailable"):
+        wrong_source.export_exchange(exchange.identifier)
+    packet = source.export_exchange(exchange.identifier)
+    target = exchange_wallet(target_db, exchange.recipient, grant, confirm=lambda *_: False)
+    with pytest.raises(PasskeyError, match="user-verification-required"):
+        target.import_exchange(exchange.identifier, packet)
+    unconfigured = PasskeyWallet(target_db, device=exchange.recipient.device, storage_key=secrets.token_bytes(32),
+                                 confirm_user=lambda *_: True)
+    with pytest.raises(PasskeyError, match="exchange-not-authorized"):
+        unconfigured.import_exchange(exchange.identifier, packet)
+
+    for changed in (
+        replace(exchange, recipient=WalletEndpoint("openWallet", "unapproved")),
+        replace(exchange, source=WalletEndpoint("openWallet", "other-source")),
+        replace(exchange, operation="transfer", recipient=WalletEndpoint("other-provider", "replacement")),
+        replace(exchange, scope=replace(exchange.scope, origin="https://login.example.test:9443")),
+        replace(exchange, public_key_sha256=secrets.token_bytes(32)),
+    ):
+        substituted = exchange_wallet(target_db, changed.recipient, replace(grant, exchange=changed))
+        with pytest.raises(PasskeyError, match="credential-unavailable"):
+            substituted.import_exchange(changed.identifier, packet)
+    target = exchange_wallet(target_db, exchange.recipient, grant)
+    with pytest.raises(PasskeyError, match="credential-unavailable"):
+        target.import_exchange(exchange.identifier, packet[:-1] + bytes([packet[-1] ^ 1]))
+    assert target.import_exchange(exchange.identifier, packet) == "imported"
+
+    device_bound = source.register(ceremony("create"))
+    ineligible = replace(grant, exchange=replace(exchange, credential_id=device_bound.credential_id))
+    source = exchange_wallet(source_db, exchange.source, ineligible, storage_key=source_key)
+    with pytest.raises(PasskeyError, match="credential-device-bound"):
+        source.export_exchange(exchange.identifier)
+    with pytest.raises(PasskeyError, match="invalid-exchange-configuration"):
+        exchange_wallet(source_db, exchange.source, replace(grant, key=source_key), storage_key=source_key)
+
+
+def test_consumed_exchange_cannot_restore_a_removed_copy(tmp_path, pairing):
+    registration, grant, source_key = prepared_exchange(tmp_path, pairing, "recover", "openWallet", "account-a")
+    exchange = grant.exchange
+    source = exchange_wallet(tmp_path / "device-a.sqlite", exchange.source, grant, storage_key=source_key)
+    target_db = tmp_path / "target.sqlite"
+    target = exchange_wallet(target_db, exchange.recipient, grant)
+    packet = source.export_exchange(exchange.identifier)
+    assert target.import_exchange(exchange.identifier, packet) == "imported"
+    # Simulate local lifecycle removal while leaving the consumed exchange receipt in place.
+    with closing(sqlite3.connect(target_db)) as connection, connection:
+        connection.execute("DELETE FROM passkey_backup WHERE id = ?", (registration.credential_id,))
+        connection.execute("DELETE FROM passkeys WHERE id = ?", (registration.credential_id,))
+    with pytest.raises(PasskeyError, match="exchange-already-consumed"):
+        target.import_exchange(exchange.identifier, packet)
