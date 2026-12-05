@@ -5,7 +5,7 @@ adapter must establish both and verify the browser's context before invoking it.
 """
 import base64
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
@@ -95,6 +95,15 @@ class Assertion:
     authenticator_data: bytes
     signature: bytes
     user_handle: bytes
+
+
+@dataclass(frozen=True)
+class PasskeyRetirement:
+    credential_id: bytes
+    replacement_id: bytes | None
+    rp_id: str
+    origin: str
+    relying_party_status: str = field(default="deregistration-required", init=False)
 
 
 _DOMAIN_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
@@ -307,11 +316,14 @@ def _verify_exchange_key(exchange: PasskeyExchange, key: ec.EllipticCurvePrivate
 class PasskeyWallet:
     """Wallet-local ES256 credentials with optional explicitly paired sync.
 
-    Both callbacks run inside the trusted platform adapter. Verify the local
+    The callbacks run inside the trusted platform adapter. Verify the local
     holder and the exact action before returning literal True. For an eligible
     registration confirm_user receives "register-sync" instead of "register".
     confirm_sync receives the direction, scope, credential ID, and peer device.
     confirm_exchange receives the direction and authenticated exchange metadata.
+    confirm_lifecycle receives the action, scope, old ID, and optional new ID.
+    verify_replacement attests to a successful site sign-in with the new ID for
+    the same account before the old credential can be retired.
     """
 
     def __init__(self, database: Path, *, storage_key: bytes,
@@ -319,7 +331,9 @@ class PasskeyWallet:
                  device: str | None = None, sync_channels: tuple[SyncChannel, ...] = (),
                  confirm_sync: Callable[[str, PasskeyScope, bytes, str], bool] | None = None,
                  provider: str = "openWallet", exchange_grants: tuple[ExchangeGrant, ...] = (),
-                 confirm_exchange: Callable[[str, PasskeyExchange], bool] | None = None):
+                 confirm_exchange: Callable[[str, PasskeyExchange], bool] | None = None,
+                 confirm_lifecycle: Callable[[str, PasskeyScope, bytes, bytes | None], bool] | None = None,
+                 verify_replacement: Callable[[PasskeyScope, bytes, bytes], bool] | None = None):
         if type(storage_key) is not bytes or len(storage_key) != 32 or not callable(confirm_user):
             raise PasskeyError("invalid-wallet-configuration")
         if sync_channels and not callable(confirm_sync):
@@ -335,7 +349,9 @@ class PasskeyWallet:
         self._endpoint = WalletEndpoint(provider, device) if device is not None else None
         self._exchange_grants = _exchanges(self._endpoint, exchange_grants, {storage_key, *(c.key for c in sync_channels)})
         self._confirm_exchange = confirm_exchange
-        with closing(sqlite3.connect(self._database)) as connection, connection:
+        self._confirm_lifecycle = confirm_lifecycle
+        self._verify_replacement = verify_replacement
+        with self._transaction() as connection:
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS passkeys (id BLOB PRIMARY KEY NOT NULL, wrapped_key BLOB NOT NULL) STRICT"
             )
@@ -351,16 +367,29 @@ class PasskeyWallet:
                 ) STRICT
             """)
 
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS passkey_retirements (digest BLOB PRIMARY KEY NOT NULL) STRICT"
+            )
+
+    @contextmanager
+    def _transaction(self):
+        # Keep key use ordered with retirement across wallet instances.
+        with closing(sqlite3.connect(self._database)) as connection, connection:
+            connection.execute("PRAGMA foreign_keys = ON")
+            connection.execute("BEGIN IMMEDIATE")
+            yield connection
+
     def _store(self, scope: PasskeyScope, credential_id: bytes, key: ec.EllipticCurvePrivateKey,
                backed_up: bool | None, *, receipt: tuple[str, bytes] | None = None) -> bool:
         wrapped = _seal(self._cipher, _private_bytes(key), _binding(scope, credential_id, backed_up, self._device))
         try:
-            with closing(sqlite3.connect(self._database)) as connection, connection:
-                connection.execute("PRAGMA foreign_keys = ON")
-                if receipt is not None:
-                    connection.execute("BEGIN IMMEDIATE")
-                    if self._recorded_exchange(connection, *receipt):
-                        return False
+            with self._transaction() as connection:
+                retired = connection.execute("SELECT 1 FROM passkey_retirements WHERE digest = ?",
+                                             (hashlib.sha256(credential_id).digest(),)).fetchone()
+                if retired is not None:
+                    raise PasskeyError("credential-retired")
+                if receipt is not None and self._recorded_exchange(connection, *receipt):
+                    return False
                 connection.execute("INSERT INTO passkeys (id, wrapped_key) VALUES (?, ?)", (credential_id, wrapped))
                 if backed_up is not None:
                     connection.execute("INSERT INTO passkey_backup (id, backed_up) VALUES (?, ?)",
@@ -388,15 +417,63 @@ class PasskeyWallet:
             raise PasskeyError("exchange-already-consumed")
         return True
 
-    def _load(self, credential_id: bytes) -> tuple[bytes, bool | None]:
-        with closing(sqlite3.connect(self._database)) as connection:
-            row = connection.execute("""
-                SELECT p.wrapped_key, b.backed_up FROM passkeys p
-                LEFT JOIN passkey_backup b USING (id) WHERE p.id = ?
-            """, (credential_id,)).fetchone()
+    @staticmethod
+    def _load(connection: sqlite3.Connection, credential_id: bytes) -> tuple[bytes, bool | None]:
+        row = connection.execute("""
+            SELECT p.wrapped_key, b.backed_up FROM passkeys p
+            LEFT JOIN passkey_backup b USING (id) WHERE p.id = ?
+        """, (credential_id,)).fetchone()
         if row is None:
             raise PasskeyError("credential-unavailable")
         return row[0], None if row[1] is None else bool(row[1])
+
+    def _read_key(self, connection: sqlite3.Connection, scope: PasskeyScope,
+                  credential_id: bytes) -> tuple[ec.EllipticCurvePrivateKey, bool | None]:
+        wrapped, backed_up = self._load(connection, credential_id)
+        binding = _binding(scope, credential_id, backed_up, self._device)
+        return _open_key(self._cipher, wrapped, binding), backed_up
+
+    def _validate_retirement(self, connection: sqlite3.Connection, scope: PasskeyScope,
+                             credential_id: bytes, replacement_id: bytes | None) -> None:
+        self._read_key(connection, scope, credential_id)
+        if replacement_id is not None:
+            self._read_key(connection, scope, replacement_id)
+
+    def _retire(self, scope: PasskeyScope, credential_id: bytes,
+                replacement_id: bytes | None) -> PasskeyRetirement:
+        if type(scope) is not PasskeyScope or not _valid_scope(scope):
+            raise PasskeyError("invalid-lifecycle-scope")
+        _require_id(credential_id)
+        if replacement_id == credential_id:
+            raise PasskeyError("replacement-must-differ")
+        with closing(sqlite3.connect(self._database)) as connection:
+            self._validate_retirement(connection, scope, credential_id, replacement_id)
+
+        operation = "remove" if replacement_id is None else "replace"
+        _require_approval(self._confirm_lifecycle, operation, scope, credential_id, replacement_id)
+        if replacement_id is not None:
+            try:
+                _require_approval(self._verify_replacement, scope, credential_id, replacement_id)
+            except PasskeyError:
+                raise PasskeyError("replacement-unverified") from None
+
+        with self._transaction() as connection:
+            self._validate_retirement(connection, scope, credential_id, replacement_id)
+            connection.execute("DELETE FROM passkey_backup WHERE id = ?", (credential_id,))
+            connection.execute("DELETE FROM passkeys WHERE id = ?", (credential_id,))
+            connection.execute("INSERT INTO passkey_retirements VALUES (?)",
+                               (hashlib.sha256(credential_id).digest(),))
+        return PasskeyRetirement(credential_id, replacement_id, scope.rp_id, scope.origin)
+
+    def remove_passkey(self, scope: PasskeyScope, credential_id: bytes) -> PasskeyRetirement:
+        """Retire this wallet's copy and return the site deregistration target."""
+        return self._retire(scope, credential_id, None)
+
+    def replace_passkey(self, scope: PasskeyScope, credential_id: bytes,
+                        replacement_id: bytes) -> PasskeyRetirement:
+        """Retire the old copy after a verified site sign-in with the new one."""
+        _require_id(replacement_id)
+        return self._retire(scope, credential_id, replacement_id)
 
     def register(self, ceremony: Ceremony, *, sync_eligible: bool = False) -> Registration:
         scope = _validate("register", ceremony)
@@ -419,10 +496,11 @@ class PasskeyWallet:
         scope = _validate("assert", ceremony)
         _require_id(credential_id)
         _require_approval(self._confirm_user, "assert", ceremony, credential_id)
-        wrapped, backed_up = self._load(credential_id)
-        key = _open_key(self._cipher, wrapped, _binding(scope, credential_id, backed_up, self._device))
-        auth_data = _authenticator_data(scope.rp_id, backed_up)
-        signature = key.sign(auth_data + hashlib.sha256(ceremony.client_data_json).digest(), ec.ECDSA(hashes.SHA256()))
+        with self._transaction() as connection:
+            key, backed_up = self._read_key(connection, scope, credential_id)
+            auth_data = _authenticator_data(scope.rp_id, backed_up)
+            signed_data = auth_data + hashlib.sha256(ceremony.client_data_json).digest()
+            signature = key.sign(signed_data, ec.ECDSA(hashes.SHA256()))
         return Assertion(credential_id, ceremony.client_data_json, auth_data, signature, scope.user_handle)
 
     def _sync_envelope(self, scope: PasskeyScope, credential_id: bytes,
@@ -437,14 +515,21 @@ class PasskeyWallet:
             raise PasskeyError("sync-not-authorized")
         return cipher, _sync_binding(scope, credential_id, source, target)
 
-    def export_for_sync(self, scope: PasskeyScope, credential_id: bytes, target_device: str) -> bytes:
-        cipher, binding = self._sync_envelope(scope, credential_id, self._device, target_device)
-        wrapped, backed_up = self._load(credential_id)
+    def _require_exportable(self, credential_id: bytes) -> None:
+        with closing(sqlite3.connect(self._database)) as connection:
+            _, backed_up = self._load(connection, credential_id)
         if backed_up is None:
             raise PasskeyError("credential-device-bound")
+
+    def export_for_sync(self, scope: PasskeyScope, credential_id: bytes, target_device: str) -> bytes:
+        cipher, binding = self._sync_envelope(scope, credential_id, self._device, target_device)
+        self._require_exportable(credential_id)
         _require_approval(self._confirm_sync, "send", scope, credential_id, target_device)
-        key = _open_key(self._cipher, wrapped, _binding(scope, credential_id, backed_up, self._device))
-        return _seal(cipher, _private_bytes(key), binding)
+        with self._transaction() as connection:
+            key, backed_up = self._read_key(connection, scope, credential_id)
+            if backed_up is None:
+                raise PasskeyError("credential-device-bound")
+            return _seal(cipher, _private_bytes(key), binding)
 
     def import_from_sync(self, scope: PasskeyScope, credential_id: bytes, source_device: str, sealed: bytes) -> None:
         cipher, binding = self._sync_envelope(scope, credential_id, source_device, self._device)
@@ -466,14 +551,14 @@ class PasskeyWallet:
 
     def export_exchange(self, identifier: str) -> bytes:
         exchange, cipher = self._exchange(identifier, "send")
-        wrapped, backed_up = self._load(exchange.credential_id)
-        if backed_up is None:
-            raise PasskeyError("credential-device-bound")
+        self._require_exportable(exchange.credential_id)
         _require_approval(self._confirm_exchange, "send", exchange)
-        local_binding = _binding(exchange.scope, exchange.credential_id, backed_up, self._device)
-        key = _open_key(self._cipher, wrapped, local_binding)
-        _verify_exchange_key(exchange, key)
-        return _seal(cipher, _private_bytes(key), _exchange_binding(exchange))
+        with self._transaction() as connection:
+            key, backed_up = self._read_key(connection, exchange.scope, exchange.credential_id)
+            if backed_up is None:
+                raise PasskeyError("credential-device-bound")
+            _verify_exchange_key(exchange, key)
+            return _seal(cipher, _private_bytes(key), _exchange_binding(exchange))
 
     def import_exchange(self, identifier: str, sealed: bytes) -> str:
         exchange, cipher = self._exchange(identifier, "receive")

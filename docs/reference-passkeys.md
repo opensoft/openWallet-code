@@ -108,3 +108,29 @@ This development reference uses in-process trusted adapters and preconfigured
 grants. It needs platform enrollment, secure key delivery and recovery UX,
 native verification, and interoperable exchange qualification. Standalone
 openPass is independent of the reference and passkey keys remain in openWallet.
+
+## Local passkey retirement and replacement
+
+A trusted adapter calls `remove_passkey(scope, credential_id)` after the holder
+selects a wallet credential. The wallet checks the exact account and site scope
+and requires local approval of the selected credential. It deletes the wrapped
+key and backup entry and records a retirement digest in the same transaction.
+The retired entry cannot sign or issue a new sync or exchange packet. A
+previously issued packet cannot recreate the retired credential in that wallet.
+
+To replace a passkey, first add the new passkey using the site's account
+security settings. Verify a sign-in at that site with the new credential. Then
+call `replace_passkey(scope, old_id, new_id)`. The adapter must confirm holder
+approval and attest to successful site sign-in with the new credential for
+that exact old and new pair. Both entries must still exist in the same wallet
+scope when the retirement commits. Failure to verify the new credential
+leaves the old entry usable.
+
+Both operations return the affected credential ID, the site origin and RP ID,
+and the status `deregistration-required`. Open the site's security settings and
+remove the **old** registration there if it is still listed. Confirm the new
+registration is still present after a replacement. The relying party controls
+its registration list, and other wallet instances manage their own copies.
+This reference exercises the local database lifecycle with synthetic site
+verification. Native controls, live site qualification, removal across copies,
+and protection against restoring an old database snapshot remain open.
