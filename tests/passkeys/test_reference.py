@@ -456,3 +456,135 @@ def test_consumed_exchange_cannot_restore_a_removed_copy(tmp_path, pairing):
         connection.execute("DELETE FROM passkeys WHERE id = ?", (registration.credential_id,))
     with pytest.raises(PasskeyError, match="exchange-already-consumed"):
         target.import_exchange(exchange.identifier, packet)
+
+
+def test_retired_passkey_stays_unavailable_after_restart_and_sync_replay(tmp_path, pairing):
+    scope = PasskeyScope("tenant-a", "account-a", "login.example.test", "https://login.example.test", b"site-user")
+    source = open_device(tmp_path, pairing, "device-a")
+    credential_id = source.register(ceremony("create"), sync_eligible=True).credential_id
+    packet = source.export_for_sync(scope, credential_id, "device-b")
+    database = tmp_path / "device-b.sqlite"
+    approved = False
+    decisions = []
+
+    def confirm(*request):
+        decisions.append(request)
+        return approved
+
+    options = dict(storage_key=secrets.token_bytes(32), device="device-b",
+                   confirm_user=lambda *_: True, sync_channels=(pairing,), confirm_sync=lambda *_: True,
+                   confirm_lifecycle=confirm)
+    wallet = PasskeyWallet(database, **options)
+    wallet.import_from_sync(scope, credential_id, "device-a", packet)
+    for wrong_scope in (replace(scope, account="another"), replace(scope, origin=scope.origin + ":9443"),
+                        replace(scope, user_handle=b"another")):
+        with pytest.raises(PasskeyError, match="credential-unavailable"):
+            wallet.remove_passkey(wrong_scope, credential_id)
+    assert decisions == []
+    with pytest.raises(PasskeyError, match="user-verification-required"):
+        wallet.remove_passkey(scope, credential_id)
+    assert wallet.get_assertion(ceremony("get"), credential_id).credential_id == credential_id
+
+    approved = True
+    receipt = wallet.remove_passkey(scope, credential_id)
+    assert decisions == [("remove", scope, credential_id, None)] * 2
+    assert (receipt.credential_id, receipt.replacement_id) == (credential_id, None)
+    assert (receipt.rp_id, receipt.origin) == (scope.rp_id, scope.origin)
+    assert receipt.relying_party_status == "deregistration-required"
+
+    restarted = PasskeyWallet(database, **options)
+    with pytest.raises(PasskeyError, match="credential-unavailable"):
+        restarted.get_assertion(ceremony("get"), credential_id)
+    with pytest.raises(PasskeyError, match="credential-retired"):
+        restarted.import_from_sync(scope, credential_id, "device-a", packet)
+    with closing(sqlite3.connect(database)) as connection:
+        assert connection.execute("SELECT * FROM passkeys").fetchall() == []
+        assert connection.execute("SELECT * FROM passkey_backup").fetchall() == []
+    assert source.get_assertion(ceremony("get"), credential_id).credential_id == credential_id
+
+
+def test_retirement_blocks_new_exports_and_existing_exchange_packets(tmp_path, pairing):
+    registration, grant, source_key = prepared_exchange(tmp_path, pairing, "recover", "openWallet", "account-a")
+    exchange = grant.exchange
+    credential_id = registration.credential_id
+    source = PasskeyWallet(tmp_path / "device-a.sqlite", storage_key=source_key, device=exchange.source.device,
+                           confirm_user=lambda *_: True, sync_channels=(pairing,), confirm_sync=lambda *_: True,
+                           exchange_grants=(grant,), confirm_exchange=lambda *_: True,
+                           confirm_lifecycle=lambda *_: True)
+    packet = source.export_exchange(exchange.identifier)
+    target = PasskeyWallet(tmp_path / "target.sqlite", storage_key=secrets.token_bytes(32),
+                           device=exchange.recipient.device, confirm_user=lambda *_: True,
+                           exchange_grants=(grant,), confirm_exchange=lambda *_: True,
+                           confirm_lifecycle=lambda *_: True)
+    assert target.import_exchange(exchange.identifier, packet) == "imported"
+    target.remove_passkey(exchange.scope, credential_id)
+    with pytest.raises(PasskeyError, match="credential-retired"):
+        target.import_exchange(exchange.identifier, packet)
+
+    source.remove_passkey(exchange.scope, credential_id)
+    with pytest.raises(PasskeyError, match="credential-unavailable"):
+        source.export_for_sync(exchange.scope, credential_id, "device-b")
+    with pytest.raises(PasskeyError, match="credential-unavailable"):
+        source.export_exchange(exchange.identifier)
+
+
+def test_replace_requires_reviewed_site_sign_in_with_distinct_active_key(tmp_path):
+    scope = PasskeyScope("tenant-a", "account-a", "login.example.test", "https://login.example.test", b"site-user")
+    decisions = []
+    accepted = set()
+
+    def confirm(*request):
+        decisions.append(request)
+        return True
+
+    def verify_site(actual_scope, old, new):
+        return (actual_scope, old, new) in accepted
+
+    wallet = PasskeyWallet(tmp_path / "wallet.sqlite", storage_key=secrets.token_bytes(32),
+                           confirm_user=lambda *_: True, confirm_lifecycle=confirm, verify_replacement=verify_site)
+    old = wallet.register(ceremony("create")).credential_id
+    new_registration = wallet.register(ceremony("create"))
+    new = new_registration.credential_id
+    wrong_origin = wallet.register(ceremony("create", origin=scope.origin + ":9443")).credential_id
+    with pytest.raises(PasskeyError, match="replacement-must-differ"):
+        wallet.replace_passkey(scope, old, old)
+    with pytest.raises(PasskeyError, match="credential-unavailable"):
+        wallet.replace_passkey(scope, old, wrong_origin)
+    assert decisions == []
+
+    with pytest.raises(PasskeyError, match="replacement-unverified"):
+        wallet.replace_passkey(scope, old, new)
+    assert wallet.get_assertion(ceremony("get"), old).credential_id == old
+
+    _, _, public_key = parse_attestation(new_registration.attestation_object)
+    assertion = wallet.get_assertion(ceremony("get"), new)
+    signed = assertion.authenticator_data + hashlib.sha256(assertion.client_data_json).digest()
+    public_key.verify(assertion.signature, signed, ec.ECDSA(hashes.SHA256()))
+    accepted.add((scope, old, new))
+
+    receipt = wallet.replace_passkey(scope, old, new)
+    assert decisions == [("replace", scope, old, new)] * 2
+    assert (receipt.credential_id, receipt.replacement_id) == (old, new)
+    assert receipt.relying_party_status == "deregistration-required"
+    with pytest.raises(PasskeyError, match="credential-unavailable"):
+        wallet.get_assertion(ceremony("get"), old)
+    assertion = wallet.get_assertion(ceremony("get"), new)
+    signed = assertion.authenticator_data + hashlib.sha256(assertion.client_data_json).digest()
+    public_key.verify(assertion.signature, signed, ec.ECDSA(hashes.SHA256()))
+
+
+def test_replacement_that_disappears_during_verification_preserves_old_key(tmp_path):
+    scope = PasskeyScope("tenant-a", "account-a", "login.example.test", "https://login.example.test", b"site-user")
+
+    def verify_site(actual_scope, _old, new):
+        wallet.remove_passkey(actual_scope, new)
+        return True
+
+    wallet = PasskeyWallet(tmp_path / "wallet.sqlite", storage_key=secrets.token_bytes(32),
+                           confirm_user=lambda *_: True, confirm_lifecycle=lambda *_: True,
+                           verify_replacement=verify_site)
+    old = wallet.register(ceremony("create")).credential_id
+    new = wallet.register(ceremony("create")).credential_id
+    with pytest.raises(PasskeyError, match="credential-unavailable"):
+        wallet.replace_passkey(scope, old, new)
+    assert wallet.get_assertion(ceremony("get"), old).credential_id == old
