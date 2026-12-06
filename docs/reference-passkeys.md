@@ -134,3 +134,32 @@ its registration list, and other wallet instances manage their own copies.
 This reference exercises the local database lifecycle with synthetic site
 verification. Native controls, live site qualification, removal across copies,
 and protection against restoring an old database snapshot remain open.
+
+## Read-only passkey availability
+
+The in-process `PasskeyLookup` adapter advertises `passkey-lookup.v1`. The
+transport establishes one `LookupEnrollment` with the authenticated client,
+holder, wallet account, and tenant. The adapter checks authorization for each
+operation and exact HTTPS origin. It must enforce transport authentication and
+rate limits at its own boundary.
+
+Send one request per selected login. Every request carries `version`,
+`correlationId` (a fresh UUID), `operation` and `origin`. A lookup may add an
+opaque `binding` or previously approved `reference`. Lookup reports bounded
+availability and returns no credential handle or account record. A result
+based on wallet inventory expires within 60 seconds.
+
+Use `confirm` to open the wallet's check-only account chooser. The approved
+reply provides a client- and site-bound opaque `binding`. Use `link` with that
+binding to ask the wallet to select and approve a passkey explicitly. The
+approved reply provides a `reference` for the same relying-party scope. A
+reference resolver rechecks current wallet state before handing the credential
+to the existing holder-verified WebAuthn flow. Removing or replacing a key
+invalidates its old reference.
+
+The reference checks existing wallet entries using their authenticated storage
+scope, including entries created before lookup support. Wallet stores with
+more than 1,024 entries return unavailable on unlinked inventory checks until
+a scope index is available. The test-only stdio provider is available in
+`tests/passkeys/lookup_fixture.py` for consumer acceptance. Native provider
+registration and production transport enrollment need separate qualification.
