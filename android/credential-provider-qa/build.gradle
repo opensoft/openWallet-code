@@ -1,0 +1,33 @@
+plugins {
+    id 'com.android.application' version '8.13.0'
+}
+android {
+    namespace 'one.opensoft.openwallet.androidqa'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId 'one.opensoft.openwallet.androidqa'
+        minSdk 34
+        targetSdk 36
+        versionCode 1
+        versionName '0.1.0-qa'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    // Deliberately ship no release variant for the disposable provider.
+    androidComponents {
+        beforeVariants(selector().withBuildType("release")) { it.enable = false }
+    }
+}
+
+dependencies {
+    implementation 'androidx.credentials:credentials:1.5.0'
+}
+
+dependencyLocking {
+    lockAllConfigurations()
+}
