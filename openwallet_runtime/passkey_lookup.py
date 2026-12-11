@@ -25,7 +25,8 @@ LOOKUP_VERSION = "passkey-lookup.v1"
 REFERENCE_VERSION = "openpass-wallet-preview-1"
 _OPAQUE = re.compile(r"[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]")
 _CORRELATION = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
-_RESULT_LIFETIME_MS = 60_000
+# Leave headroom below the consumer ceiling for clock differences.
+_RESULT_LIFETIME_MS = 55_000
 _MAX_LOCAL_ENTRIES = 1024
 
 

@@ -55,7 +55,7 @@ def test_lookup_confirmation_custody_and_lifecycle(tmp_path):
     assert approvals == []
     matched = call(provider, "lookup", binding=binding)
     assert matched["status"] == "available"
-    assert matched["expiresAt"] == 160_000
+    assert matched["expiresAt"] == 155_000
     assert set(matched) == {"version", "correlationId", "status", "expiresAt"}
     assert b"site-user" not in json.dumps(matched).encode()
     with pytest.raises(PasskeyError, match="credential-unavailable"):
